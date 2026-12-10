@@ -63,7 +63,9 @@ jobs:
               redirect: 'manual', signal: AbortSignal.timeout(45000),
             });
             if (response.ok || image && [302, 404].includes(response.status)) return response;
-            throw new Error('O Criador retornou HTTP ' + response.status + ' ao ler ' + path + '.');
+            const diagnostic = await response.json().catch(() => ({}));
+            const stage = /^[a-z-]+$/.test(diagnostic.auth ?? '') ? ' (' + diagnostic.auth + ')' : '';
+            throw new Error('O Criador retornou HTTP ' + response.status + stage + ' ao ler ' + path + '.');
           }
 
           async function collect(entries, fn) {
