@@ -31,19 +31,22 @@ jobs:
       - name: Calcular com os vínculos do Criador
         id: calcular
         env:
-          ENDPOINT: https://criador-termometro.renanmorg.workers.dev/placar-publicacao
+          ENDPOINT: https://placar-publicacao.renanmorg.workers.dev/placar-publicacao
+          AUDIENCE: https://criador-termometro.renanmorg.workers.dev/placar-publicacao
         run: |
           node --input-type=module <<'JS'
           import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
           import { join } from 'node:path';
 
           const endpoint = process.env.ENDPOINT;
+          const audience = process.env.AUDIENCE;
+          const creatorOrigin = new URL(audience).origin;
           let token;
           let renewAt = 0;
           async function getToken() {
             if (token && Date.now() < renewAt) return token;
             const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
-            url.searchParams.set('audience', endpoint);
+            url.searchParams.set('audience', audience);
             const response = await fetch(url, {
               headers: {Authorization: 'Bearer ' + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},
               redirect: 'error', signal: AbortSignal.timeout(30000),
@@ -101,17 +104,21 @@ jobs:
           const publicPhotos = new Map([...records.values()].flatMap(record => record.category.items
             .filter(item => item.publishedImage && item.publicSourceImage)
             .map(item => [item.publishedImage, item.publicSourceImage])));
+          function publicImage(url) {
+            const poster = url.origin === creatorOrigin && /^\/tmdb-api\/image\/(w185|w342|w500|original)\/(.+)$/.exec(url.pathname);
+            return poster ? 'https://image.tmdb.org/t/p/' + poster[1] + '/' + poster[2] : url.href;
+          }
           const candidates = result.categories.flatMap(root => root.candidates).filter(candidate => candidate.image);
           const photos = new Map(await collect([...new Set(candidates.map(candidate => candidate.image))], async address => {
             const url = new URL(publicPhotos.get(address) ?? address);
             const archived = '/studio-api/placar/imagem/';
-            if (url.origin !== new URL(endpoint).origin || !url.pathname.startsWith(archived)) return [address, url.href];
+            if (url.origin !== creatorOrigin || !url.pathname.startsWith(archived)) return [address, publicImage(url)];
             const response = await creator('imagem/' + url.pathname.slice(archived.length), true);
             if (response.status === 404) return [address, ''];
             if (response.status === 302) {
               const saved = new URL(response.headers.get('location'), endpoint);
               if (saved.protocol !== 'https:') throw new Error('Endereço de cartaz inválido.');
-              return [address, saved.href];
+              return [address, publicImage(saved)];
             }
             const type = response.headers.get('content-type');
             if (!/^image\/(?:png|jpeg|jpg|webp|gif|avif)$/.test(type ?? '')) throw new Error('Formato de cartaz inválido.');
