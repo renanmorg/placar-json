@@ -2,9 +2,6 @@ name: Publicar Placar Pré-Oscar
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/publicar-placar.yml']
 
 permissions: {}
 
@@ -13,114 +10,45 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  calcular:
+  receber:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
       contents: read
     outputs:
-      arquivos: ${{ steps.calcular.outputs.arquivos }}
+      arquivos: ${{ steps.receber.outputs.arquivos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1c # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - name: Calcular com os vínculos do Criador
-        id: calcular
+      - name: Receber os JSONs do Criador
+        id: receber
         env:
           ENDPOINT: https://placar-publicacao.renanmorg.workers.dev/placar-publicacao
-          CRIADOR: https://criador-termometro.renanmorg.workers.dev
           SYNC_TOKEN: ${{ secrets.PLACAR_PUBLICACAO_TOKEN }}
         run: |
           node --input-type=module <<'JS'
           import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
           import { join } from 'node:path';
 
-          const endpoint = process.env.ENDPOINT;
-          const creatorOrigin = process.env.CRIADOR;
           const token = process.env.SYNC_TOKEN;
-          delete process.env.SYNC_TOKEN;
           if (!token) throw new Error('A credencial de publicação não está configurada.');
-
-          async function creator(path, image = false) {
-            const response = await fetch(endpoint + '/' + path, {
-              headers: {Authorization: 'Bearer ' + token},
-              redirect: 'manual', signal: AbortSignal.timeout(45000),
-            });
-            if (response.ok || image && [302, 404].includes(response.status)) return response;
-            throw new Error('O Criador retornou HTTP ' + response.status + ' ao ler ' + path + '.');
-          }
-
-          async function collect(entries, fn) {
-            const values = [];
-            for (let offset = 0; offset < entries.length; offset += 6) {
-              values.push(...await Promise.all(entries.slice(offset, offset + 6).map(fn)));
-            }
-            return values;
-          }
-
-          const current = JSON.parse(await readFile('version-placar.json', 'utf8'));
-          const sourceState = async () => (await creator('estado')).json();
-          const state = await sourceState();
-          if (!state.ready) {
-            console.log('Aguardando o primeiro vínculo salvo no Criador.');
+          const response = await fetch(process.env.ENDPOINT + '/arquivos', {
+            headers: {Authorization: 'Bearer ' + token},
+            redirect: 'manual', signal: AbortSignal.timeout(45000),
+          });
+          if (!response.ok) throw new Error('Falha ao receber os JSONs do Criador. HTTP ' + response.status);
+          const files = await response.json();
+          if (!files.ready) {
+            console.log('Aguardando os JSONs do Criador.');
             process.exit(0);
           }
-          if (current.revisaoCriador === state.revision) {
+          const current = JSON.parse(await readFile('version-placar.json', 'utf8'));
+          if (current.revisaoCriador === files.version.revisaoCriador) {
             console.log('Os dois JSONs já estão atualizados.');
             process.exit(0);
           }
-
-          const [moduleText, catalogue] = await Promise.all([
-            creator('motor').then(response => response.text()),
-            creator('catalogo').then(response => response.json()),
-          ]);
-          const engine = await import('data:text/javascript;base64,' + Buffer.from(moduleText).toString('base64'));
-          const records = new Map(await collect(state.bindings, async binding => {
-            const ref = binding.draftId + '/' + binding.categoryId;
-            return [ref, await creator('categoria/' + ref).then(response => response.json())];
-          }));
-          const result = engine.calculateLinkedDrafts(catalogue, state.bindings, records, state.season);
-          if (result.pendingAssociations.length) {
-            console.log('::notice::Há candidaturas que precisam de revisão no Criador.');
-            process.exit(0);
-          }
-
-          const publicPhotos = new Map([...records.values()].flatMap(record => record.category.items
-            .filter(item => item.publishedImage && item.publicSourceImage)
-            .map(item => [item.publishedImage, item.publicSourceImage])));
-          function publicImage(url) {
-            const poster = url.origin === creatorOrigin && /^\/tmdb-api\/image\/(w185|w342|w500|original)\/(.+)$/.exec(url.pathname);
-            return poster ? 'https://image.tmdb.org/t/p/' + poster[1] + '/' + poster[2] : url.href;
-          }
-          const candidates = result.categories.flatMap(root => root.candidates).filter(candidate => candidate.image);
-          const photos = new Map(await collect([...new Set(candidates.map(candidate => candidate.image))], async address => {
-            const url = new URL(publicPhotos.get(address) ?? address);
-            const archived = '/studio-api/placar/imagem/';
-            if (url.origin !== creatorOrigin || !url.pathname.startsWith(archived)) return [address, publicImage(url)];
-            const response = await creator('imagem/' + url.pathname.slice(archived.length), true);
-            if (response.status === 404) return [address, ''];
-            if (response.status === 302) {
-              const saved = new URL(response.headers.get('location'), endpoint);
-              if (saved.protocol !== 'https:') throw new Error('Endereço de cartaz inválido.');
-              return [address, publicImage(saved)];
-            }
-            const type = response.headers.get('content-type');
-            if (!/^image\/(?:png|jpeg|jpg|webp|gif|avif)$/.test(type ?? '')) throw new Error('Formato de cartaz inválido.');
-            return [address, 'data:' + type + ';base64,' + Buffer.from(await response.arrayBuffer()).toString('base64')];
-          }));
-          for (const candidate of candidates) candidate.image = photos.get(candidate.image);
-
-          if ((await sourceState()).revision !== state.revision) {
-            console.log('O Criador mudou durante a geração. A próxima execução usará a revisão nova.');
-            process.exit(0);
-          }
-          const files = engine.weeblyFiles(result, catalogue);
-          if (!files.version.totalCandidatos && !current.revisaoCriador) {
-            console.log('Aguardando o primeiro Placar com candidaturas.');
-            process.exit(0);
-          }
-          files.version.revisaoCriador = state.revision;
           await mkdir('arquivos-placar', {recursive: true});
           for (const [file, data] of [['placar.json', files.placar], ['version-placar.json', files.version]]) {
             await writeFile(join('arquivos-placar', file), JSON.stringify(data) + '\n');
@@ -128,7 +56,7 @@ jobs:
           await appendFile(process.env.GITHUB_OUTPUT, 'arquivos=true\n');
           JS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.calcular.outputs.arquivos == 'true'
+        if: steps.receber.outputs.arquivos == 'true'
         with:
           name: arquivos-placar
           path: |
@@ -138,8 +66,8 @@ jobs:
           retention-days: 1
 
   publicar:
-    needs: calcular
-    if: needs.calcular.outputs.arquivos == 'true'
+    needs: receber
+    if: needs.receber.outputs.arquivos == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 6
     permissions:
